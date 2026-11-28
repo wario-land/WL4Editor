@@ -70,6 +70,7 @@ private:
 
     void ParseSoundData();
     void PopulateTree();
+    void RefreshSelectedEntry(int entryType, int entryId);
     void ApplyFilter();
     void UpdateStatusLabel();
     void UpdateSelectedActions();

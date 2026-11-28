@@ -1,6 +1,8 @@
 <RCC>
     <qresource prefix="/">
         <file>SoundData/WL4SoundDatabase.json</file>
+        <file>SoundData/WL4VanillaBars.json</file>
+        <file>SoundData/WL4VanillaSongTable.json</file>
         <file>Sound/MPlayCompat.s</file>
     </qresource>
 </RCC>

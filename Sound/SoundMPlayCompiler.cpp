@@ -1,5 +1,6 @@
 #include "SoundMPlayCompiler.h"
 
+#include "SoundMPlaySourceNormalizer.h"
 #include "SoundSAssembler.h"
 
 #include <QFile>
@@ -19,17 +20,6 @@ namespace Sound
             return QString::fromUtf8(file.readAll());
         }
 
-        int declaredTrackCount(const QString &source)
-        {
-            const QRegularExpression expression(
-                        QStringLiteral("(?m)^\\s*\\.byte\\s+(\\d+)\\s*@\\s*NumTrks\\b"));
-            const QRegularExpressionMatch match = expression.match(source);
-            if (!match.hasMatch())
-                return -1;
-            bool ok = false;
-            const int count = match.captured(1).toInt(&ok);
-            return ok ? count : -1;
-        }
     } // namespace
 
     QString SoundMPlayCompiler::compileFile(const QString &sFile, quint32 dataAddress,
@@ -55,10 +45,13 @@ namespace Sound
                     QStringLiteral("(?m)^\\s*\\.include\\s+\"(?:MPlayDef|MPlayCompat)\\.s\"\\s*$"));
         source.replace(includeExpression, compat);
 
-        const int trackCount = declaredTrackCount(source);
-        if (trackCount >= 0 && (trackCount < 1 || trackCount > 16))
-            return QStringLiteral("MPlay source declares %1 tracks; WL4 supports 1..16.")
-                    .arg(trackCount);
+        QString normalizeError;
+        MPlaySourceHeader headerInfo;
+        source = MPlaySourceNormalizer::normalize(source, &normalizeError, &headerInfo);
+        if (!normalizeError.isEmpty())
+            return normalizeError;
+        if (!headerInfo.found || headerInfo.trackCount < 1 || headerInfo.trackCount > 16)
+            return QStringLiteral("MPlay source has no valid 1..16 track header.");
 
         if (normalizedSource)
             *normalizedSource = source;

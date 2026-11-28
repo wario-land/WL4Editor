@@ -10,12 +10,14 @@
 
 namespace Sound
 {
-    // Writes the complete sound project to
-    // <rom directory>/<rom base name>_sound/:
+    // Writes the generated baseline to
+    // <rom directory>/<rom base name>_sound/base/:
     //   soundmanifest.json
-    //   songs/<id>_<name>.s
+    //   songs/<id>.s
+    //   samples/*.wav
     //   soundfont/WL4.sf2
-    //   README.txt
+    //   psg.json
+    // The sibling overrides/ folder is user-owned and is never modified here.
     //
     // The .s files are the authoritative song format. MIDI export is added in
     // the next phase. The function returns an error string, or an empty string

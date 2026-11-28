@@ -8,12 +8,12 @@
 
 namespace Sound
 {
-    // MPlay disassembler. It walks the command stream to find
-    // GOTO/PATT/REPT pointers and emits a self-contained .s file that the
-    // external arm-none-eabi toolchain can assemble. Known commands are
-    // emitted as readable .byte rows with mnemonic comments; unknown commands
-    // and running-status argument runs remain raw .byte data so no byte is
-    // lost. All addresses are ROM file offsets.
+    // MPlay disassembler. It decodes the command stream, including
+    // running-status notes/commands, and emits a self-contained .s file for
+    // the external arm-none-eabi toolchain. Known commands become readable
+    // .byte rows with mnemonic/raw comments; only genuinely unknown or
+    // ambiguous bytes remain raw .byte data. All addresses are ROM file
+    // offsets.
     class SoundSExporter
     {
     public:

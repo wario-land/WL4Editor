@@ -160,6 +160,7 @@ namespace Sound
 
         // Staged import state (Phase 2). The .s file is assembled at save time.
         bool importFromS = false;
+        bool restoreFromBase = false;
         QString importedSFile;
         QByteArray importedSHash;
     };

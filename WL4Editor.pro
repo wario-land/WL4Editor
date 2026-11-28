@@ -73,6 +73,10 @@ SOURCES += \
     Sound/SoundImporter.cpp \
     Sound/SoundMidiExporter.cpp \
     Sound/SoundMPlayCompiler.cpp \
+    Sound/SoundMPlayDecoder.cpp \
+    Sound/SoundMPlaySourceNormalizer.cpp \
+    Sound/SoundProjectLayout.cpp \
+    Sound/SoundVanillaReference.cpp \
     Sound/SoundParser.cpp \
     Sound/SoundPsgIO.cpp \
     Sound/SoundSAssembler.cpp \
@@ -148,6 +152,10 @@ HEADERS += \
     Sound/SoundImporter.h \
     Sound/SoundMidiExporter.h \
     Sound/SoundMPlayCompiler.h \
+    Sound/SoundMPlayDecoder.h \
+    Sound/SoundMPlaySourceNormalizer.h \
+    Sound/SoundProjectLayout.h \
+    Sound/SoundVanillaReference.h \
     Sound/SoundParser.h \
     Sound/SoundPsgIO.h \
     Sound/SoundSAssembler.h \

@@ -3,6 +3,8 @@
 #include "FileIOUtils.h"
 #include "SoundEnvelope.h"
 #include "SoundFontReader.h"
+#include "SoundMPlaySourceNormalizer.h"
+#include "SoundProjectLayout.h"
 #include "SoundPsgIO.h"
 #include "SoundWavIO.h"
 #include "WL4Constants.h"
@@ -41,30 +43,6 @@ namespace Sound
             return nullptr;
         }
 
-        struct SourceHeader
-        {
-            int trackCount = -1;
-            int priority = -1;
-            int echo = -1;
-        };
-
-        SourceHeader parseSourceHeader(const QString &text)
-        {
-            SourceHeader header;
-            const QRegularExpression expression(
-                        QStringLiteral("(?m)^\\s*\\.byte\\s+(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)"));
-            const QRegularExpressionMatch match = expression.match(text);
-            if (!match.hasMatch())
-                return header;
-            bool ok = false;
-            header.trackCount = match.captured(1).toInt(&ok);
-            if (!ok)
-                header.trackCount = -1;
-            header.priority = match.captured(3).toInt();
-            header.echo = match.captured(4).toInt();
-            return header;
-        }
-
         bool voiceUsesSample(const Voice &voice, const QSet<int> &sampleIds)
         {
             if (voice.sampleId >= 0 && sampleIds.contains(voice.sampleId))
@@ -92,7 +70,7 @@ namespace Sound
     {
         ImportResult result;
 
-        const QString manifestPath = QDir(folder).filePath(QStringLiteral("soundmanifest.json"));
+        const QString manifestPath = SoundProjectLayout::baseManifestPath(folder);
         QFile manifestFile(manifestPath);
         if (!manifestFile.open(QIODevice::ReadOnly))
         {
@@ -111,6 +89,36 @@ namespace Sound
         }
 
         const QJsonObject root = document.object();
+
+        QHash<int, QString> overrideSongHashes;
+        QHash<int, QString> overrideSampleHashes;
+        QString overrideSf2Hash;
+        QString overridePsgHash;
+        {
+            QFile overrideFile(SoundProjectLayout::overrideIndexPath(folder));
+            if (overrideFile.open(QIODevice::ReadOnly))
+            {
+                const QJsonObject overrideRoot =
+                        QJsonDocument::fromJson(overrideFile.readAll()).object();
+                for (const QJsonValue &value : overrideRoot.value(QStringLiteral("songs")).toArray())
+                {
+                    const QJsonObject object = value.toObject();
+                    overrideSongHashes.insert(object.value(QStringLiteral("id")).toInt(-1),
+                                              object.value(QStringLiteral("hash")).toString());
+                }
+                for (const QJsonValue &value : overrideRoot.value(QStringLiteral("samples")).toArray())
+                {
+                    const QJsonObject object = value.toObject();
+                    overrideSampleHashes.insert(object.value(QStringLiteral("id")).toInt(-1),
+                                                object.value(QStringLiteral("hash")).toString());
+                }
+                overrideSf2Hash = overrideRoot.value(QStringLiteral("soundfont"))
+                        .toObject().value(QStringLiteral("hash")).toString();
+                overridePsgHash = overrideRoot.value(QStringLiteral("psg"))
+                        .toObject().value(QStringLiteral("hash")).toString();
+            }
+        }
+
         if (root.value(QStringLiteral("format")).toString() != QStringLiteral("WL4Editor.soundProject"))
         {
             result.error = QStringLiteral("soundmanifest.json is not a WL4Editor sound project.");
@@ -153,6 +161,7 @@ namespace Sound
         {
             song.changed = false;
             song.importFromS = false;
+            song.restoreFromBase = false;
             song.importedSFile.clear();
             song.importedSHash.clear();
         }
@@ -189,7 +198,10 @@ namespace Sound
                 continue;
             }
 
-            const QString absolutePath = QDir(folder).absoluteFilePath(relativePath);
+            const QString basePath = QDir(folder).absoluteFilePath(relativePath);
+            const QString overridePath = SoundProjectLayout::overrideSongPath(folder, id);
+            const bool usingOverride = QFileInfo::exists(overridePath);
+            const QString absolutePath = usingOverride ? overridePath : basePath;
             if (!FileIOUtils::IsPathInsideDirectory(absolutePath, folder))
             {
                 result.warnings.append(QStringLiteral("Song %1 .s path escapes the project folder.").arg(id));
@@ -207,7 +219,9 @@ namespace Sound
             source.close();
 
             const QByteArray sourceHash = QCryptographicHash::hash(content, QCryptographicHash::Sha1).toHex();
-            const QString manifestSourceHash = object.value(QStringLiteral("sHash")).toString();
+            const QString manifestSourceHash = usingOverride
+                    ? overrideSongHashes.value(id)
+                    : object.value(QStringLiteral("sHash")).toString();
             const QString manifestName = object.value(QStringLiteral("name")).toString();
             const int manifestBankId = object.value(QStringLiteral("bankId")).toInt(-1);
             const int manifestMs = object.value(QStringLiteral("ms")).toInt(song->ms);
@@ -217,15 +231,64 @@ namespace Sound
             const bool metadataChanged = (!manifestName.isEmpty() && manifestName != song->name) ||
                     (manifestBankId >= 0 && manifestBankId != song->bankId) ||
                     manifestMs != song->ms || manifestMe != song->me;
-            if (sourceUnchanged && !metadataChanged)
+            const bool removedOverride = !usingOverride && overrideSongHashes.contains(id);
+            const bool vanillaBase = object.value(QStringLiteral("baseState")).toString() ==
+                    QStringLiteral("vanilla");
+            const bool restoreCandidate = !usingOverride && vanillaBase &&
+                    sourceUnchanged && !metadataChanged &&
+                    song->state == SongState::Custom;
+            if (sourceUnchanged && !metadataChanged && !removedOverride && !restoreCandidate)
             {
                 continue; // neither the source nor its project metadata changed
             }
 
+            if (sourceUnchanged && !metadataChanged && vanillaBase &&
+                    (removedOverride || song->state == SongState::Custom))
+            {
+                const QJsonObject baseEntry = object.value(QStringLiteral("baseEntry")).toObject();
+                QString pointerText = baseEntry.value(QStringLiteral("pointer")).toString();
+                if (pointerText.startsWith(QStringLiteral("0x"), Qt::CaseInsensitive))
+                    pointerText.remove(0, 2);
+                const quint32 pointer = pointerText.toUInt(nullptr, 16);
+                if (pointer >= 0x08000000u)
+                    song->romAddress = pointer - 0x08000000u;
+                song->trackAddresses.clear();
+                for (const QJsonValue &track : object.value(QStringLiteral("trackAddresses")).toArray())
+                {
+                    const QString text = track.toString();
+                    bool ok = false;
+                    const quint32 address = text.toUInt(&ok, 0);
+                    if (ok)
+                        song->trackAddresses.append(address);
+                }
+                song->trackCount = object.value(QStringLiteral("trackCount")).toInt(
+                            song->trackAddresses.size());
+                song->bankId = object.value(QStringLiteral("bankId")).toInt(song->bankId);
+                song->ms = static_cast<quint16>(object.value(QStringLiteral("ms")).toInt(song->ms));
+                song->me = static_cast<quint16>(object.value(QStringLiteral("me")).toInt(song->me));
+                song->priority = static_cast<quint8>(
+                            object.value(QStringLiteral("priority")).toInt(song->priority));
+                song->echo = static_cast<quint8>(
+                            object.value(QStringLiteral("echo")).toInt(song->echo));
+                if (!object.value(QStringLiteral("name")).toString().isEmpty())
+                    song->name = object.value(QStringLiteral("name")).toString();
+                song->state = SongState::Vanilla;
+                song->restoreFromBase = true;
+                song->changed = true;
+                result.changedSongIds.append(song->id);
+                continue;
+            }
+
             const QString text = QString::fromUtf8(content);
-            const SourceHeader sourceHeader = parseSourceHeader(text);
-            if (sourceHeader.trackCount >= 0 &&
-                    (sourceHeader.trackCount < 1 || sourceHeader.trackCount > 16))
+            const MPlaySourceHeader sourceHeader = MPlaySourceNormalizer::analyzeHeader(text);
+            if (!sourceHeader.found)
+            {
+                result.warnings.append(QStringLiteral(
+                            "Song %1 was not staged: no valid MPlay song header was found in %2.")
+                        .arg(id).arg(relativePath));
+                continue;
+            }
+            if (sourceHeader.trackCount < 1 || sourceHeader.trackCount > 16)
             {
                 result.warnings.append(QStringLiteral(
                             "Song %1 was not staged: its .s declares %2 tracks; "
@@ -285,7 +348,10 @@ namespace Sound
             if (relativePath.isEmpty())
                 continue;
 
-            const QString absolutePath = QDir(folder).absoluteFilePath(relativePath);
+            const QString basePath = QDir(folder).absoluteFilePath(relativePath);
+            const QString overridePath = SoundProjectLayout::overrideSamplePath(folder, id);
+            const bool usingOverride = QFileInfo::exists(overridePath);
+            const QString absolutePath = usingOverride ? overridePath : basePath;
             if (!FileIOUtils::IsPathInsideDirectory(absolutePath, folder))
             {
                 result.warnings.append(QStringLiteral("Sample %1 WAV path escapes the project folder.").arg(id));
@@ -296,14 +362,16 @@ namespace Sound
             if (!source.open(QIODevice::ReadOnly))
             {
                 result.warnings.append(QStringLiteral("Sample %1 WAV file is missing: %2")
-                                       .arg(id).arg(relativePath));
+                                       .arg(id).arg(absolutePath));
                 continue;
             }
             const QByteArray content = source.readAll();
             source.close();
 
             const QByteArray sourceHash = QCryptographicHash::hash(content, QCryptographicHash::Sha1).toHex();
-            const QString manifestSourceHash = object.value(QStringLiteral("wavHash")).toString();
+            const QString manifestSourceHash = usingOverride
+                    ? overrideSampleHashes.value(id)
+                    : object.value(QStringLiteral("wavHash")).toString();
             if (!manifestSourceHash.isEmpty() &&
                     manifestSourceHash.compare(QString::fromLatin1(sourceHash), Qt::CaseInsensitive) == 0)
             {
@@ -356,7 +424,11 @@ namespace Sound
         const QString sf2Relative = soundfont.value(QStringLiteral("file")).toString();
         if (!sf2Relative.isEmpty())
         {
-            const QString sf2Path = QDir(folder).absoluteFilePath(sf2Relative);
+            const bool usingSf2Override = QFileInfo::exists(
+                        SoundProjectLayout::overrideSf2Path(folder));
+            const QString sf2Path = usingSf2Override
+                    ? SoundProjectLayout::overrideSf2Path(folder)
+                    : QDir(folder).absoluteFilePath(sf2Relative);
             if (FileIOUtils::IsPathInsideDirectory(sf2Path, folder))
             {
                 QFile sf2File(sf2Path);
@@ -370,7 +442,9 @@ namespace Sound
                     sf2File.close();
                     const QByteArray sf2Hash = QCryptographicHash::hash(
                                 sf2Content, QCryptographicHash::Sha1).toHex();
-                    const QString manifestSf2Hash = soundfont.value(QStringLiteral("hash")).toString();
+                    const QString manifestSf2Hash = usingSf2Override
+                            ? overrideSf2Hash
+                            : soundfont.value(QStringLiteral("hash")).toString();
                     if (manifestSf2Hash.isEmpty() ||
                             manifestSf2Hash.compare(QString::fromLatin1(sf2Hash),
                                                     Qt::CaseInsensitive) != 0)
@@ -798,15 +872,22 @@ namespace Sound
             }
         }
 
-        const QString psgPath = QDir(folder).filePath(QStringLiteral("psg.json"));
+        const QJsonObject psgManifest =
+                document.object().value(QStringLiteral("psg")).toObject();
+        const bool usingPsgOverride = QFileInfo::exists(
+                    SoundProjectLayout::overridePsgPath(folder));
+        const QString psgPath = usingPsgOverride
+                ? SoundProjectLayout::overridePsgPath(folder)
+                : QDir(folder).absoluteFilePath(
+                      psgManifest.value(QStringLiteral("file")).toString());
         QFile psgFile(psgPath);
         if (psgFile.exists() && psgFile.open(QIODevice::ReadOnly))
         {
             const QByteArray psgBytes = psgFile.readAll();
             psgFile.close();
-            const QJsonObject psgManifest =
-                    document.object().value(QStringLiteral("psg")).toObject();
-            const QString expectedHash = psgManifest.value(QStringLiteral("hash")).toString();
+            const QString expectedHash = usingPsgOverride
+                    ? overridePsgHash
+                    : psgManifest.value(QStringLiteral("hash")).toString();
             const QString actualHash = QString::fromLatin1(
                         QCryptographicHash::hash(psgBytes, QCryptographicHash::Sha1).toHex());
             if (expectedHash.isEmpty() || expectedHash != actualHash)

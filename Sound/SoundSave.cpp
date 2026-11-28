@@ -1,6 +1,7 @@
 #include "SoundSave.h"
 
 #include "ROMUtils.h"
+#include "SoundProjectLayout.h"
 #include "SoundPsgIO.h"
 #include "SoundMPlayCompiler.h"
 #include "SoundSAssembler.h"
@@ -32,7 +33,8 @@ namespace Sound
         {
             Sample,
             Bank,
-            Song
+            Song,
+            RestoreSong
         };
 
         struct Job
@@ -45,6 +47,9 @@ namespace Sound
             QByteArray data; // sample header+PCM, or a copy of the bank
             quint32 oldBase = 0;
             quint32 oldEnd = 0;
+            quint32 basePointer = 0;
+            quint16 baseMs = 0;
+            quint16 baseMe = 0;
             unsigned int chunkIndex = 0;
         };
 
@@ -176,7 +181,7 @@ namespace Sound
             if (folder.isEmpty())
                 return;
 
-            const QString path = QDir(folder).filePath(QStringLiteral("soundmanifest.json"));
+            const QString path = SoundProjectLayout::baseManifestPath(folder);
             QFile file(path);
             if (!file.open(QIODevice::ReadOnly))
                 return;
@@ -213,8 +218,12 @@ namespace Sound
                         const QByteArray sourceHash = QCryptographicHash::hash(
                                     source.readAll(), QCryptographicHash::Sha1).toHex();
                         source.close();
-                        object.insert(QStringLiteral("sHash"),
-                                      QString::fromLatin1(sourceHash));
+                        const QString relative = QDir(folder).relativeFilePath(job.sFile);
+                        if (!relative.startsWith(QStringLiteral("overrides/")))
+                        {
+                            object.insert(QStringLiteral("sHash"),
+                                          QString::fromLatin1(sourceHash));
+                        }
                         object.insert(QStringLiteral("name"), job.song->name);
                         object.insert(QStringLiteral("bankId"), job.song->bankId);
                         object.insert(QStringLiteral("ms"), job.song->ms);
@@ -239,6 +248,17 @@ namespace Sound
                         continue;
                     if (!job.sample->importedWavFile.isEmpty())
                     {
+                        const QString relative = QDir(folder).relativeFilePath(
+                                    job.sample->importedWavFile);
+                        if (relative.startsWith(QStringLiteral("overrides/")))
+                        {
+                            object.insert(QStringLiteral("sha1"),
+                                          QString::fromLatin1(job.sample->sha1));
+                            object.insert(QStringLiteral("size"),
+                                          static_cast<int>(job.sample->size));
+                            samples[i] = object;
+                            break;
+                        }
                         QFile source(job.sample->importedWavFile);
                         if (source.open(QIODevice::ReadOnly))
                         {
@@ -412,8 +432,55 @@ namespace Sound
             affectedBanks.insert(bank.id);
         }
 
+        QVector<Job> restoreJobs;
+        QHash<int, QJsonObject> baseSongEntries;
+        {
+            QFile baseManifest(SoundProjectLayout::baseManifestPath(projectFolder));
+            if (baseManifest.open(QIODevice::ReadOnly))
+            {
+                const QJsonObject baseRoot =
+                        QJsonDocument::fromJson(baseManifest.readAll()).object();
+                for (const QJsonValue &value : baseRoot.value(QStringLiteral("songs")).toArray())
+                {
+                    const QJsonObject object = value.toObject();
+                    baseSongEntries.insert(object.value(QStringLiteral("id")).toInt(-1), object);
+                }
+            }
+        }
+
         for (Song &song : data.songs)
         {
+            if (song.restoreFromBase)
+            {
+                const QJsonObject entry = baseSongEntries.value(song.id);
+                const QJsonObject baseEntry = entry.value(QStringLiteral("baseEntry")).toObject();
+                const QString baseState = entry.value(QStringLiteral("baseState")).toString();
+                if (baseState == QStringLiteral("vanilla") && !baseEntry.isEmpty())
+                {
+                    Job job;
+                    job.kind = JobKind::RestoreSong;
+                    job.song = &song;
+                    QString pointerText = baseEntry.value(QStringLiteral("pointer")).toString();
+                    if (pointerText.startsWith(QStringLiteral("0x"), Qt::CaseInsensitive))
+                        pointerText.remove(0, 2);
+                    job.basePointer = static_cast<quint32>(pointerText.toUInt(nullptr, 16));
+                    job.baseMs = static_cast<quint16>(
+                                baseEntry.value(QStringLiteral("ms")).toInt());
+                    job.baseMe = static_cast<quint16>(
+                                baseEntry.value(QStringLiteral("me")).toInt());
+                    restoreJobs.append(job);
+                    continue;
+                }
+
+                // base is custom or has no entry: compile the base source.
+                const QString baseFile = entry.value(QStringLiteral("sFile")).toString();
+                if (baseFile.isEmpty())
+                    return QStringLiteral("Song %1 has no base source or base entry.").arg(song.id);
+                song.importedSFile = QDir(projectFolder).absoluteFilePath(baseFile);
+                song.importFromS = true;
+                song.restoreFromBase = false;
+            }
+
             if (!song.changed || !song.importFromS)
                 continue;
             if (song.bankId < 0 || song.bankId >= WL4Constants::SoundBankCount ||
@@ -435,7 +502,7 @@ namespace Sound
             jobs.append(job);
         }
 
-        if (jobs.isEmpty())
+        if (jobs.isEmpty() && restoreJobs.isEmpty())
             return QString();
 
         bool needsAssembler = false;
@@ -505,6 +572,15 @@ namespace Sound
                               ROMUtils::SaveDataChunkType::SoundSampleChunk))
                     changedOldChunks.insert(job.sample->romAddress);
             }
+        }
+
+        for (const Job &job : restoreJobs)
+        {
+            const quint32 entry = WL4Constants::SongTable +
+                    static_cast<quint32>(job.song->id) * 8;
+            const quint32 pointer = pointerToOffset(readU32(romData, romLength, entry));
+            if (isChunkAt(pointer, ROMUtils::SaveDataChunkType::SoundSongChunk))
+                changedOldChunks.insert(pointer);
         }
 
         QVector<unsigned int> invalidationChunks;
@@ -636,7 +712,7 @@ namespace Sound
                     ROMUtils::ROMFileMetadata->FilePath,
                     invalidationChunks,
                     allocator,
-                    [&jobs, &jobChunkIndices, &data, &postprocessError](unsigned char *tempFile,
+                    [&jobs, &restoreJobs, &jobChunkIndices, &data, &postprocessError](unsigned char *tempFile,
                                                      std::map<int, int> indexToChunkPtr) -> QString
         {
             QHash<int, quint32> newSampleData;
@@ -800,6 +876,15 @@ namespace Sound
                 }
             }
 
+            for (const Job &job : restoreJobs)
+            {
+                const quint32 entry = WL4Constants::SongTable +
+                        static_cast<quint32>(job.song->id) * 8;
+                writeU32(tempFile + entry, job.basePointer);
+                writeU16(tempFile + entry + 4, job.baseMs);
+                writeU16(tempFile + entry + 6, job.baseMe);
+            }
+
             for (int i = 0; i < jobs.size(); ++i)
             {
                 if (jobs[i].kind != JobKind::Song)
@@ -856,6 +941,92 @@ namespace Sound
         }
 
         updateManifestAfterSave(projectFolder, jobs);
+        {
+            const QString indexFile = SoundProjectLayout::overrideIndexPath(projectFolder);
+            QJsonObject indexRoot;
+            QFile existing(indexFile);
+            if (existing.open(QIODevice::ReadOnly))
+            {
+                indexRoot = QJsonDocument::fromJson(existing.readAll()).object();
+                existing.close();
+            }
+            indexRoot.insert(QStringLiteral("format"), 1);
+
+            QJsonArray indexSongs = indexRoot.value(QStringLiteral("songs")).toArray();
+            QHash<int, int> songIndex;
+            for (int i = 0; i < indexSongs.size(); ++i)
+                songIndex.insert(indexSongs.at(i).toObject().value(QStringLiteral("id")).toInt(-1), i);
+            for (const Job &job : jobs)
+            {
+                if (job.kind != JobKind::Song)
+                    continue;
+                const QString relative = QDir(projectFolder).relativeFilePath(job.sFile);
+                if (!relative.startsWith(QStringLiteral("overrides/")))
+                    continue;
+                QFile source(job.sFile);
+                if (!source.open(QIODevice::ReadOnly))
+                    continue;
+                const QString hash = QString::fromLatin1(QCryptographicHash::hash(
+                            source.readAll(), QCryptographicHash::Sha1).toHex());
+                source.close();
+                QJsonObject object;
+                object.insert(QStringLiteral("id"), job.song->id);
+                object.insert(QStringLiteral("sFile"), relative);
+                object.insert(QStringLiteral("hash"), hash);
+                if (songIndex.contains(job.song->id))
+                    indexSongs.replace(songIndex.value(job.song->id), object);
+                else
+                {
+                    songIndex.insert(job.song->id, indexSongs.size());
+                    indexSongs.append(object);
+                }
+            }
+            for (const Job &job : restoreJobs)
+            {
+                if (songIndex.contains(job.song->id))
+                    indexSongs.removeAt(songIndex.value(job.song->id));
+            }
+            indexRoot.insert(QStringLiteral("songs"), indexSongs);
+
+            QJsonArray indexSamples = indexRoot.value(QStringLiteral("samples")).toArray();
+            QHash<int, int> sampleIndex;
+            for (int i = 0; i < indexSamples.size(); ++i)
+                sampleIndex.insert(indexSamples.at(i).toObject().value(QStringLiteral("id")).toInt(-1), i);
+            for (const Job &job : jobs)
+            {
+                if (job.kind != JobKind::Sample || job.sample->importedWavFile.isEmpty())
+                    continue;
+                const QString relative = QDir(projectFolder).relativeFilePath(
+                            job.sample->importedWavFile);
+                if (!relative.startsWith(QStringLiteral("overrides/")))
+                    continue;
+                QFile source(job.sample->importedWavFile);
+                if (!source.open(QIODevice::ReadOnly))
+                    continue;
+                const QString hash = QString::fromLatin1(QCryptographicHash::hash(
+                            source.readAll(), QCryptographicHash::Sha1).toHex());
+                source.close();
+                QJsonObject object;
+                object.insert(QStringLiteral("id"), job.sample->id);
+                object.insert(QStringLiteral("wavFile"), relative);
+                object.insert(QStringLiteral("hash"), hash);
+                if (sampleIndex.contains(job.sample->id))
+                    indexSamples.replace(sampleIndex.value(job.sample->id), object);
+                else
+                {
+                    sampleIndex.insert(job.sample->id, indexSamples.size());
+                    indexSamples.append(object);
+                }
+            }
+            indexRoot.insert(QStringLiteral("samples"), indexSamples);
+
+            QFile indexOut(indexFile);
+            if (indexOut.open(QIODevice::WriteOnly | QIODevice::Truncate))
+            {
+                indexOut.write(QJsonDocument(indexRoot).toJson(QJsonDocument::Indented));
+                indexOut.close();
+            }
+        }
         if (progress)
             progress(totalSteps, totalSteps);
 
@@ -863,6 +1034,16 @@ namespace Sound
         {
             for (Program &program : bank.programs)
                 program.changed = false;
+        }
+
+        for (Job &job : restoreJobs)
+        {
+            job.song->restoreFromBase = false;
+            job.song->changed = false;
+            job.song->importFromS = false;
+            job.song->importedSFile.clear();
+            job.song->importedSHash.clear();
+            job.song->state = SongState::Vanilla;
         }
 
         for (Job &job : jobs)

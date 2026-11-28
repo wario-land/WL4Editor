@@ -3,6 +3,7 @@
 
 #include "Sound/SoundExport.h"
 #include "Sound/SoundImporter.h"
+#include "Sound/SoundProjectLayout.h"
 #include "Sound/SoundParser.h"
 #include "Sound/SoundSave.h"
 #include "ROMUtils.h"
@@ -184,7 +185,7 @@ bool SoundManagerDialog::SongSourceExists(int songId, QString *sourcePath) const
 {
     const QString folder = Sound::SoundExport::defaultFolder(
                 ROMUtils::ROMFileMetadata->FilePath);
-    QFile manifestFile(folder + QStringLiteral("/soundmanifest.json"));
+    QFile manifestFile(Sound::SoundProjectLayout::baseManifestPath(folder));
     if (!manifestFile.open(QIODevice::ReadOnly))
         return false;
     const QJsonDocument document = QJsonDocument::fromJson(manifestFile.readAll());
@@ -201,11 +202,13 @@ bool SoundManagerDialog::SongSourceExists(int songId, QString *sourcePath) const
         const QString relativePath = object.value(QStringLiteral("sFile")).toString();
         if (relativePath.isEmpty())
             return false;
-        const QString absolutePath = QDir(folder).absoluteFilePath(relativePath);
-        if (!QFileInfo::exists(absolutePath))
+        const QString basePath = QDir(folder).absoluteFilePath(relativePath);
+        const QString effectivePath = Sound::SoundProjectLayout::effectiveSongPath(
+                    folder, songId, basePath);
+        if (!QFileInfo::exists(effectivePath))
             return false;
         if (sourcePath)
-            *sourcePath = absolutePath;
+            *sourcePath = effectivePath;
         return true;
     }
     return false;
@@ -220,6 +223,7 @@ bool SoundManagerDialog::StageSongMetadataEdit(Sound::Song *song)
         return false;
     song->importedSFile = sourcePath;
     song->importFromS = true;
+    song->restoreFromBase = false;
     song->changed = true;
     return true;
 }
@@ -284,7 +288,9 @@ void SoundManagerDialog::PopulateTree()
             stateText = QStringLiteral("Empty");
         else if (song->state == Sound::SongState::Custom)
             stateText = QStringLiteral("Custom");
-        if (song->changed)
+        if (song->restoreFromBase)
+            stateText = QStringLiteral("Restore");
+        else if (song->changed)
             stateText = QStringLiteral("Changed");
 
         songsRoot->appendRow(CreateEntryRow(song->name, song->id, EntryType::Song,
@@ -561,6 +567,26 @@ void SoundManagerDialog::reject()
     QDialog::reject();
 }
 
+void SoundManagerDialog::RefreshSelectedEntry(int entryType, int entryId)
+{
+    if (entryType <= 0 || entryId < 0 || !entryModel)
+    {
+        ClearDetailPanel();
+        return;
+    }
+    const QModelIndexList matches = entryModel->match(
+                entryModel->index(0, 0), RoleEntryId, entryId, -1, Qt::MatchRecursive);
+    for (const QModelIndex &index : matches)
+    {
+        if (index.siblingAtColumn(0).data(RoleEntryType).toInt() == entryType)
+        {
+            ui->treeViewEntries->setCurrentIndex(index.siblingAtColumn(0));
+            return;
+        }
+    }
+    ClearDetailPanel();
+}
+
 void SoundManagerDialog::ClearDetailPanel()
 {
     while (QLayoutItem *item = ui->verticalLayout_Details->takeAt(0))
@@ -665,15 +691,22 @@ Sound::Program *SoundManagerDialog::FindProgramMutable(int bankId, int programIn
 void SoundManagerDialog::BuildSongDetail(const Sound::Song &song)
 {
     const int songId = song.id;
+    const bool restoreStaged = song.restoreFromBase;
+    const bool importStaged = song.importFromS && !restoreStaged;
     QString sourcePath;
     const bool metadataEditable = SongSourceExists(songId, &sourcePath);
     QGroupBox *general = CreateGroup(tr("General"));
     AddReadOnlyRow(general, tr("ID"), QString::number(song.id),
                    tr("ROM song-table slot. The project manifest uses this id to choose the target song."));
 
-    auto *editState = new QLabel(metadataEditable
-                                 ? tr("Editable: project source found.")
-                                 : tr("Editing requires Export All."), general);
+    QString editingText = metadataEditable
+            ? tr("Editable: project source found.")
+            : tr("Editing requires Export All.");
+    if (restoreStaged)
+        editingText = tr("Restore vanilla staged; Save applies the base entry.");
+    else if (importStaged)
+        editingText = tr("Imported source staged; Save writes the new song data.");
+    auto *editState = new QLabel(editingText, general);
     editState->setWordWrap(true);
     editState->setToolTip(metadataEditable
                           ? tr("Name, bank, ms and me can be edited and will be saved through the project source.")
@@ -682,7 +715,6 @@ void SoundManagerDialog::BuildSongDetail(const Sound::Song &song)
         layout->addRow(tr("Editing"), editState);
 
     auto *nameEdit = new QLineEdit(song.name, general);
-    nameEdit->setEnabled(metadataEditable);
     nameEdit->setToolTip(tr("Project display name. It is stored in soundmanifest.json, not in the ROM."));
     if (auto *layout = qobject_cast<QFormLayout *>(general->layout()))
     {
@@ -696,9 +728,14 @@ void SoundManagerDialog::BuildSongDetail(const Sound::Song &song)
         stateText = tr("Empty");
     else if (song.state == Sound::SongState::Custom)
         stateText = tr("Custom");
+    if (restoreStaged)
+        stateText = tr("Restore vanilla (staged)");
+    else if (importStaged)
+        stateText = tr("Imported (staged)");
     AddReadOnlyRow(general, tr("State"), stateText,
                    tr("Vanilla uses the ROM's original song data; Custom has been replaced or edited; Empty has no playable song data."));
-    AddReadOnlyRow(general, tr("ROM address"), hexAddress(song.romAddress),
+    AddReadOnlyRow(general, tr("ROM address"),
+                   importStaged ? tr("Pending Save") : hexAddress(song.romAddress),
                    tr("ROM file offset of the current song header."));
 
     QSpinBox *bankSpin = AddSpinRow(general, tr("Bank id"), song.bankId, 0, 10,
@@ -707,9 +744,7 @@ void SoundManagerDialog::BuildSongDetail(const Sound::Song &song)
                                   tr("MusicInfo.Trackgroup1. Selects the MPlay player/track group used to play this song."));
     QSpinBox *meSpin = AddSpinRow(general, tr("Track group me"), song.me, 0, 7,
                                   tr("MusicInfo.Trackgroup2. Preserved in the Song Table; the vanilla engine does not read it, but custom uses may."));
-    bankSpin->setEnabled(metadataEditable);
-    msSpin->setEnabled(metadataEditable);
-    meSpin->setEnabled(metadataEditable);
+
     AddReadOnlyRow(general, tr("Echo (header byte)"), QString::number(song.echo),
                    tr("Song header sound-mode/reverb byte. Bit 7 enables the SoundMode call; low 7 bits are the level. Edit the header byte in the .s file."));
     AddReadOnlyRow(general, tr("Tracks"), QString::number(song.trackCount),
@@ -801,20 +836,24 @@ void SoundManagerDialog::BuildSongDetail(const Sound::Song &song)
     connect(meSpin, QOverload<int>::of(&QSpinBox::valueChanged), this,
             [applyMe](int) { applyMe(); });
 
-    if (!song.trackAddresses.isEmpty())
+    if (importStaged || restoreStaged || !song.trackAddresses.isEmpty())
     {
         QGroupBox *tracks = CreateGroup(tr("Track Addresses"));
-        auto *table = new QTableWidget(song.trackAddresses.size(), 2, tracks);
+        const int rows = importStaged ? qMax(0, song.trackCount)
+                                      : song.trackAddresses.size();
+        auto *table = new QTableWidget(rows, 2, tracks);
         table->setHorizontalHeaderLabels({ tr("Track"), tr("ROM address") });
         table->setToolTip(tr("Track index and the ROM file offset of each track stream."));
         table->horizontalHeaderItem(0)->setToolTip(tr("Track index inside this song."));
         table->horizontalHeaderItem(1)->setToolTip(tr("ROM file offset of this track's byte stream."));
         table->setEditTriggers(QAbstractItemView::NoEditTriggers);
         table->horizontalHeader()->setStretchLastSection(true);
-        for (int row = 0; row < song.trackAddresses.size(); ++row)
+        for (int row = 0; row < rows; ++row)
         {
             table->setItem(row, 0, new QTableWidgetItem(QString::number(row)));
-            table->setItem(row, 1, new QTableWidgetItem(hexAddress(song.trackAddresses[row])));
+            table->setItem(row, 1, new QTableWidgetItem(importStaged
+                                                       ? tr("Pending Save")
+                                                       : hexAddress(song.trackAddresses[row])));
         }
         table->resizeColumnsToContents();
         if (auto *layout = qobject_cast<QFormLayout *>(tracks->layout()))
@@ -1256,9 +1295,9 @@ void SoundManagerDialog::on_pushButtonExportAll_clicked()
     if (QDir(folder).exists())
     {
         if (QMessageBox::question(this, tr("Export sound project"),
-                                  tr("The folder already exists:\n%1\n\n"
-                                     "Regenerate auxiliary files? Existing .s files are preserved; "
-                                     "fresh disassembly is written as .exported.s.")
+                                  tr("The project folder already exists:\n%1\n\n"
+                                     "The generated base folder will be rebuilt. "
+                                     "Files under overrides/ are not modified.")
                                   .arg(folder)) != QMessageBox::Yes)
             return;
     }
@@ -1338,8 +1377,10 @@ void SoundManagerDialog::on_pushButtonImportAll_clicked()
         return;
     }
 
+    const int previousType = selectedEntryType;
+    const int previousId = selectedEntryId;
     PopulateTree();
-    ClearDetailPanel();
+    RefreshSelectedEntry(previousType, previousId);
     UpdateStatusLabel();
 
     QString message = tr("%1 song(s), %2 sample(s) and %3 program(s) staged for import.")
@@ -1444,7 +1485,7 @@ void SoundManagerDialog::on_pushButtonExportSelected_clicked()
 
     const QString folder = Sound::SoundExport::defaultFolder(
                 ROMUtils::ROMFileMetadata->FilePath);
-    const QString projectManifestPath = folder + QStringLiteral("/soundmanifest.json");
+    const QString projectManifestPath = Sound::SoundProjectLayout::baseManifestPath(folder);
     if (!QFileInfo::exists(projectManifestPath))
     {
         // Export Selected needs the project manifest to merge one entry into.
@@ -1486,7 +1527,8 @@ void SoundManagerDialog::on_pushButtonExportSelected_clicked()
     QJsonObject tempRoot;
     QString error;
     if (!readJsonObject(projectManifestPath, &projectRoot, &error) ||
-            !readJsonObject(temp.path() + QStringLiteral("/soundmanifest.json"), &tempRoot, &error))
+            !readJsonObject(Sound::SoundProjectLayout::baseManifestPath(temp.path()),
+                            &tempRoot, &error))
     {
         QMessageBox::critical(this, tr("Export selected"), error);
         return;
@@ -1562,7 +1604,7 @@ void SoundManagerDialog::on_pushButtonImportSelected_clicked()
 
     const QString folder = Sound::SoundExport::defaultFolder(
                 ROMUtils::ROMFileMetadata->FilePath);
-    const QString projectManifestPath = folder + QStringLiteral("/soundmanifest.json");
+    const QString projectManifestPath = Sound::SoundProjectLayout::baseManifestPath(folder);
     QJsonObject projectRoot;
     QString error;
     if (!readJsonObject(projectManifestPath, &projectRoot, &error))
@@ -1578,6 +1620,16 @@ void SoundManagerDialog::on_pushButtonImportSelected_clicked()
         QMessageBox::critical(this, tr("Import selected"), tr("Cannot create a temporary folder."));
         return;
     }
+
+    QDir().mkpath(temp.path() + QStringLiteral("/base"));
+    auto copyEffective = [&](const QString &targetRelative, const QString &source) -> bool
+    {
+        const QString target = QDir(temp.path()).absoluteFilePath(targetRelative);
+        if (!QDir().mkpath(QFileInfo(target).dir().path()))
+            return false;
+        QFile::remove(target);
+        return QFile::copy(source, target);
+    };
 
     QJsonObject tempRoot;
     tempRoot.insert(QStringLiteral("format"), projectRoot.value(QStringLiteral("format")));
@@ -1601,9 +1653,13 @@ void SoundManagerDialog::on_pushButtonImportSelected_clicked()
         }
         const QJsonObject entry = songs.at(index).toObject();
         tempSongs.append(entry);
-        if (!copyRelativeFile(folder, temp.path(), entry.value(QStringLiteral("sFile")).toString(), &error))
+        const QString source = Sound::SoundProjectLayout::effectiveSongPath(
+                    folder, selectedEntryId,
+                    QDir(folder).absoluteFilePath(entry.value(QStringLiteral("sFile")).toString()));
+        if (!copyEffective(entry.value(QStringLiteral("sFile")).toString(), source))
         {
-            QMessageBox::critical(this, tr("Import selected"), error);
+            QMessageBox::critical(this, tr("Import selected"),
+                                  tr("Cannot copy the selected song source."));
             return;
         }
     }
@@ -1619,9 +1675,13 @@ void SoundManagerDialog::on_pushButtonImportSelected_clicked()
         }
         const QJsonObject entry = samples.at(index).toObject();
         tempSamples.append(entry);
-        if (!copyRelativeFile(folder, temp.path(), entry.value(QStringLiteral("wavFile")).toString(), &error))
+        const QString source = Sound::SoundProjectLayout::effectiveSamplePath(
+                    folder, selectedEntryId,
+                    QDir(folder).absoluteFilePath(entry.value(QStringLiteral("wavFile")).toString()));
+        if (!copyEffective(entry.value(QStringLiteral("wavFile")).toString(), source))
         {
-            QMessageBox::critical(this, tr("Import selected"), error);
+            QMessageBox::critical(this, tr("Import selected"),
+                                  tr("Cannot copy the selected sample source."));
             return;
         }
 
@@ -1632,13 +1692,18 @@ void SoundManagerDialog::on_pushButtonImportSelected_clicked()
         {
             const QJsonObject songEntry = songs.at(0).toObject();
             tempSongs.append(songEntry);
-            copyRelativeFile(folder, temp.path(), songEntry.value(QStringLiteral("sFile")).toString(), nullptr);
+            const QString songSource = Sound::SoundProjectLayout::effectiveSongPath(
+                        folder, songEntry.value(QStringLiteral("id")).toInt(-1),
+                        QDir(folder).absoluteFilePath(
+                            songEntry.value(QStringLiteral("sFile")).toString()));
+            copyEffective(songEntry.value(QStringLiteral("sFile")).toString(), songSource);
         }
     }
 
     tempRoot.insert(songsKey, tempSongs);
     tempRoot.insert(samplesKey, tempSamples);
-    if (!writeJsonObject(temp.path() + QStringLiteral("/soundmanifest.json"), tempRoot, &error))
+    if (!writeJsonObject(Sound::SoundProjectLayout::baseManifestPath(temp.path()),
+                         tempRoot, &error))
     {
         QMessageBox::critical(this, tr("Import selected"), error);
         return;
@@ -1663,8 +1728,10 @@ void SoundManagerDialog::on_pushButtonImportSelected_clicked()
         return;
     }
 
+    const int previousType = selectedEntryType;
+    const int previousId = selectedEntryId;
     PopulateTree();
-    ClearDetailPanel();
+    RefreshSelectedEntry(previousType, previousId);
     UpdateStatusLabel();
     QString message = tr("Selected item staged for import.\n"
                          "Changed songs: %1, samples: %2, programs: %3.")

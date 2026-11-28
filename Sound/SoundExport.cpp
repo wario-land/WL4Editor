@@ -2,9 +2,12 @@
 
 #include "SoundFontWriter.h"
 #include "SoundMidiExporter.h"
+#include "SoundProjectLayout.h"
 #include "SoundPsgIO.h"
+#include "SoundVanillaReference.h"
 #include "SoundSExporter.h"
 #include "SoundWavIO.h"
+#include "WL4Constants.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -23,6 +26,16 @@ namespace Sound
         QString hexValue(quint32 value)
         {
             return QStringLiteral("0x") + QString::number(value, 16).toUpper();
+        }
+
+        quint32 readU32(const unsigned char *data, quint32 size, quint32 offset)
+        {
+            if (!data || offset + 4 > size)
+                return 0;
+            return static_cast<quint32>(data[offset]) |
+                   (static_cast<quint32>(data[offset + 1]) << 8) |
+                   (static_cast<quint32>(data[offset + 2]) << 16) |
+                   (static_cast<quint32>(data[offset + 3]) << 24);
         }
 
         QString sanitizeFileName(const QString &name)
@@ -114,12 +127,23 @@ namespace Sound
         QDir folderDir(folder);
         if (!folderDir.exists() && !QDir().mkpath(folder))
             return QStringLiteral("Cannot create export folder: %1").arg(folder);
-        if (!QDir().mkpath(folder + QStringLiteral("/songs")))
-            return QStringLiteral("Cannot create songs folder in %1").arg(folder);
-        if (!QDir().mkpath(folder + QStringLiteral("/soundfont")))
-            return QStringLiteral("Cannot create soundfont folder in %1").arg(folder);
-        if (!QDir().mkpath(folder + QStringLiteral("/samples")))
-            return QStringLiteral("Cannot create samples folder in %1").arg(folder);
+
+        const QString baseFolder = SoundProjectLayout::baseFolder(folder);
+        const QString overridesFolder = SoundProjectLayout::overridesFolder(folder);
+        if (QDir(baseFolder).exists() && !QDir(baseFolder).removeRecursively())
+            return QStringLiteral("Cannot clear the generated base folder: %1").arg(baseFolder);
+        if (!QDir().mkpath(baseFolder + QStringLiteral("/songs")))
+            return QStringLiteral("Cannot create base songs folder in %1").arg(baseFolder);
+        if (!QDir().mkpath(baseFolder + QStringLiteral("/soundfont")))
+            return QStringLiteral("Cannot create base soundfont folder in %1").arg(baseFolder);
+        if (!QDir().mkpath(baseFolder + QStringLiteral("/samples")))
+            return QStringLiteral("Cannot create base samples folder in %1").arg(baseFolder);
+        if (!QDir().mkpath(overridesFolder))
+            return QStringLiteral("Cannot create overrides folder in %1").arg(overridesFolder);
+
+        const ParseResult vanillaData = SoundVanillaReference::parse(rom, romSize);
+        if (!vanillaData.error.isEmpty())
+            return QStringLiteral("Cannot build the vanilla baseline: %1").arg(vanillaData.error);
 
         // The generated .s files include this clean-room constant file. The
         // compiler also has an embedded copy, but the project ships it so GBA
@@ -127,7 +151,7 @@ namespace Sound
         QFile compatSource(QStringLiteral(":/Sound/MPlayCompat.s"));
         if (!compatSource.open(QIODevice::ReadOnly))
             return QStringLiteral("Cannot load the built-in MPlay compatibility constants.");
-        QFile compatTarget(folder + QStringLiteral("/songs/MPlayCompat.s"));
+        QFile compatTarget(baseFolder + QStringLiteral("/songs/MPlayCompat.s"));
         if (!compatTarget.open(QIODevice::WriteOnly | QIODevice::Truncate))
             return QStringLiteral("Cannot write songs/MPlayCompat.s: %1")
                     .arg(compatTarget.errorString());
@@ -136,13 +160,13 @@ namespace Sound
         compatSource.close();
 
         int songCount = 0;
-        for (const Song &song : data.songs)
+        for (const Song &song : vanillaData.songs)
         {
             if (song.state != SongState::Empty)
                 ++songCount;
         }
         int sampleCount = 0;
-        for (const Sample &sample : data.samples)
+        for (const Sample &sample : vanillaData.samples)
         {
             if (!sample.pcm.isEmpty())
                 ++sampleCount;
@@ -155,31 +179,19 @@ namespace Sound
         QStringList warnings;
         QJsonArray songsArray;
 
-        for (const Song &song : data.songs)
+        for (const Song &song : vanillaData.songs)
         {
             if (song.state == SongState::Empty)
                 continue;
 
             const QString fileName = QStringLiteral("%1.s")
                     .arg(song.id, 4, 10, QLatin1Char('0'));
-            const QString filePath = folder + QStringLiteral("/songs/") + fileName;
-            const QString freshPath = filePath + QStringLiteral(".exported.s");
+            const QString filePath = baseFolder + QStringLiteral("/songs/") + fileName;
 
-            // The .s file is the user's authoritative source. Never overwrite
-            // an existing one during a full export; keep the fresh disassembly
-            // beside it instead. This protects hand-edited or MIDI-converted
-            // sources even when the current disassembler still has raw fallback.
-            const QString error = SoundSExporter::exportSong(data, song, rom, romSize,
-                                                             freshPath, &warnings);
+            const QString error = SoundSExporter::exportSong(vanillaData, song, rom, romSize,
+                                                             filePath, &warnings);
             if (!error.isEmpty())
                 return error;
-
-            if (!QFileInfo::exists(filePath))
-            {
-                if (!QFile::rename(freshPath, filePath))
-                    return QStringLiteral("Cannot move generated song source into place: %1")
-                            .arg(filePath);
-            }
 
             QFile sourceFile(filePath);
             QByteArray sourceHash;
@@ -192,8 +204,8 @@ namespace Sound
 
             const QString midiFileName = QStringLiteral("%1.mid")
                     .arg(song.id, 4, 10, QLatin1Char('0'));
-            const QString midiPath = folder + QStringLiteral("/songs/") + midiFileName;
-            const QString midiError = SoundMidiExporter::exportSong(data, song, rom, romSize,
+            const QString midiPath = baseFolder + QStringLiteral("/songs/") + midiFileName;
+            const QString midiError = SoundMidiExporter::exportSong(vanillaData, song, rom, romSize,
                                                                    midiPath, &warnings);
             if (!midiError.isEmpty())
                 return midiError;
@@ -209,9 +221,24 @@ namespace Sound
             object.insert(QStringLiteral("priority"), song.priority);
             object.insert(QStringLiteral("echo"), song.echo);
             object.insert(QStringLiteral("bankId"), song.bankId);
-            object.insert(QStringLiteral("sFile"), QStringLiteral("songs/") + fileName);
+            object.insert(QStringLiteral("sFile"), QStringLiteral("base/songs/") + fileName);
             object.insert(QStringLiteral("sHash"), QString::fromLatin1(sourceHash));
-            object.insert(QStringLiteral("mFile"), QStringLiteral("songs/") + midiFileName);
+            object.insert(QStringLiteral("mFile"), QStringLiteral("base/songs/") + midiFileName);
+
+            const QJsonObject vanillaEntry = SoundVanillaReference::songEntry(song.id);
+            if (!vanillaEntry.isEmpty())
+            {
+                QJsonObject baseEntry;
+                baseEntry.insert(QStringLiteral("pointer"),
+                                 vanillaEntry.value(QStringLiteral("pointer")).toString());
+                baseEntry.insert(QStringLiteral("ms"),
+                                 vanillaEntry.value(QStringLiteral("ms")).toInt());
+                baseEntry.insert(QStringLiteral("me"),
+                                 vanillaEntry.value(QStringLiteral("me")).toInt());
+                object.insert(QStringLiteral("baseState"), QStringLiteral("vanilla"));
+                object.insert(QStringLiteral("baseEntry"), baseEntry);
+            }
+
             QJsonArray tracks;
             for (quint32 address : song.trackAddresses)
                 tracks.append(hexValue(address));
@@ -225,7 +252,7 @@ namespace Sound
 
         QHash<int, QString> sampleWavFiles;
         QHash<int, QString> sampleWavHashes;
-        for (const Sample &sample : data.samples)
+        for (const Sample &sample : vanillaData.samples)
         {
             if (sample.pcm.isEmpty())
                 continue;
@@ -233,7 +260,7 @@ namespace Sound
             const QString fileName = QStringLiteral("samples/%1_%2.wav")
                     .arg(sample.id, 4, 10, QLatin1Char('0'))
                     .arg(sanitizeFileName(sample.name));
-            const QString filePath = folder + QLatin1Char('/') + fileName;
+            const QString filePath = baseFolder + QLatin1Char('/') + fileName;
             const QString wavError = SoundWavIO::write(sample, filePath);
             if (!wavError.isEmpty())
                 return wavError;
@@ -254,16 +281,16 @@ namespace Sound
                 progress(current, total);
         }
 
-        const QString psgPath = folder + QStringLiteral("/psg.json");
-        const QString psgError = SoundPsgIO::write(data, psgPath);
+        const QString psgPath = baseFolder + QStringLiteral("/psg.json");
+        const QString psgError = SoundPsgIO::write(vanillaData, psgPath);
         if (!psgError.isEmpty())
             return psgError;
         ++current;
         if (progress)
             progress(current, total);
 
-        const QString sf2Path = folder + QStringLiteral("/soundfont/WL4.sf2");
-        const QString sf2Error = SoundFontWriter::write(data, sf2Path, &warnings);
+        const QString sf2Path = baseFolder + QStringLiteral("/soundfont/WL4.sf2");
+        const QString sf2Error = SoundFontWriter::write(vanillaData, sf2Path, &warnings);
         if (!sf2Error.isEmpty())
             return sf2Error;
         ++current;
@@ -289,7 +316,7 @@ namespace Sound
         romObject.insert(QStringLiteral("layout"), layout);
 
         QJsonArray banksArray;
-        for (const Bank &bank : data.banks)
+        for (const Bank &bank : vanillaData.banks)
         {
             QJsonObject bankObject;
             bankObject.insert(QStringLiteral("id"), bank.id);
@@ -309,10 +336,10 @@ namespace Sound
                 programObject.insert(QStringLiteral("type"),
                                      VoiceTypeName(program.voice.type));
                 if (program.voice.sampleId >= 0 &&
-                        program.voice.sampleId < data.samples.size())
+                        program.voice.sampleId < vanillaData.samples.size())
                 {
                     programObject.insert(QStringLiteral("sample"),
-                                         data.samples[program.voice.sampleId].name);
+                                         vanillaData.samples[program.voice.sampleId].name);
                 }
                 programObject.insert(QStringLiteral("exportedToSf2"),
                                      voiceHasSf2Sample(program.voice, data));
@@ -323,7 +350,7 @@ namespace Sound
         }
 
         QJsonArray samplesArray;
-        for (const Sample &sample : data.samples)
+        for (const Sample &sample : vanillaData.samples)
         {
             if (sample.id < 0 || sample.pcm.isEmpty())
                 continue;
@@ -337,7 +364,8 @@ namespace Sound
             object.insert(QStringLiteral("loopStart"), static_cast<int>(sample.loopStart));
             object.insert(QStringLiteral("size"), static_cast<int>(sample.size));
             object.insert(QStringLiteral("sha1"), QString::fromLatin1(sample.sha1));
-            object.insert(QStringLiteral("wavFile"), sampleWavFiles.value(sample.id));
+            object.insert(QStringLiteral("wavFile"),
+                          QStringLiteral("base/") + sampleWavFiles.value(sample.id));
             object.insert(QStringLiteral("wavHash"), sampleWavHashes.value(sample.id));
             samplesArray.append(object);
         }
@@ -348,7 +376,8 @@ namespace Sound
 
         QJsonObject root;
         root.insert(QStringLiteral("format"), QStringLiteral("WL4Editor.soundProject"));
-        root.insert(QStringLiteral("version"), 1);
+        root.insert(QStringLiteral("version"), 2);
+        root.insert(QStringLiteral("layoutVersion"), 2);
         root.insert(QStringLiteral("generated"),
                     QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
         root.insert(QStringLiteral("rom"), romObject);
@@ -357,7 +386,7 @@ namespace Sound
         root.insert(QStringLiteral("samples"), samplesArray);
         root.insert(QStringLiteral("warnings"), warningsArray);
         QJsonObject soundfont;
-        soundfont.insert(QStringLiteral("file"), QStringLiteral("soundfont/WL4.sf2"));
+        soundfont.insert(QStringLiteral("file"), QStringLiteral("base/soundfont/WL4.sf2"));
         QFile sf2File(sf2Path);
         if (sf2File.open(QIODevice::ReadOnly))
         {
@@ -370,7 +399,7 @@ namespace Sound
         root.insert(QStringLiteral("soundfont"), soundfont);
 
         QJsonObject psgObject;
-        psgObject.insert(QStringLiteral("file"), QStringLiteral("psg.json"));
+        psgObject.insert(QStringLiteral("file"), QStringLiteral("base/psg.json"));
         QFile psgFile(psgPath);
         if (psgFile.open(QIODevice::ReadOnly))
         {
@@ -382,20 +411,19 @@ namespace Sound
         }
         root.insert(QStringLiteral("psg"), psgObject);
 
-        QFile manifest(folder + QStringLiteral("/soundmanifest.json"));
+        QFile manifest(baseFolder + QStringLiteral("/soundmanifest.json"));
         if (!manifest.open(QIODevice::WriteOnly | QIODevice::Truncate))
             return QStringLiteral("Cannot write soundmanifest.json: %1").arg(manifest.errorString());
         manifest.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
         manifest.close();
 
-        QFile readme(folder + QStringLiteral("/README.txt"));
+        QFile readme(baseFolder + QStringLiteral("/README.txt"));
         if (readme.open(QIODevice::WriteOnly | QIODevice::Truncate))
         {
             const QByteArray text =
                     "WL4Editor Sound Project\r\n"
                     "======================\r\n\r\n"
-                    "songs/*.s        Authoritative MPlay source. Edit loops/patterns/MEMACC here.\r\n"
-                    "songs/*.exported.s  Fresh disassembly written beside a preserved .s file.\r\n"
+                    "base/songs/*.s   Generated MPlay source. Rebuilt by Export All.\r\n"
                     "songs/MPlayCompat.s  Clean-room MPlay symbolic constants used by the sources.\r\n"
                     "songs/*.mid      Lossy MuseScore convenience export; .s is authoritative.\r\n"
                     "soundfont/*.sf2  SoundFont 2 bank for Polyphone. PSG Programs are omitted.\r\n"
@@ -408,6 +436,117 @@ namespace Sound
                     "- MIDI is a lossy convenience export; .s is the authoritative song format.\r\n";
             readme.write(text);
             readme.close();
+        }
+
+        QJsonObject overrideRoot;
+        {
+            QFile existing(SoundProjectLayout::overrideIndexPath(folder));
+            if (existing.open(QIODevice::ReadOnly))
+            {
+                overrideRoot = QJsonDocument::fromJson(existing.readAll()).object();
+                existing.close();
+            }
+            overrideRoot.insert(QStringLiteral("format"), 1);
+
+            QJsonArray overrideSongs = overrideRoot.value(QStringLiteral("songs")).toArray();
+            QHash<int, int> songIndices;
+            for (int i = 0; i < overrideSongs.size(); ++i)
+                songIndices.insert(overrideSongs.at(i).toObject()
+                                   .value(QStringLiteral("id")).toInt(-1), i);
+
+            for (const Song &song : data.songs)
+            {
+                if (song.state == SongState::Empty)
+                    continue;
+                const QString path = SoundProjectLayout::overrideSongPath(folder, song.id);
+                if (QFileInfo::exists(path))
+                    continue;
+                if (SoundVanillaReference::matches(song, rom, romSize))
+                    continue;
+
+                if (!QDir().mkpath(QFileInfo(path).dir().path()))
+                    return QStringLiteral("Cannot create override folder for %1.").arg(path);
+                const QString error = SoundSExporter::exportSong(
+                            data, song, rom, romSize, path, &warnings);
+                if (!error.isEmpty())
+                    return error;
+
+                QFile source(path);
+                if (!source.open(QIODevice::ReadOnly))
+                    continue;
+                const QString hash = QString::fromLatin1(QCryptographicHash::hash(
+                            source.readAll(), QCryptographicHash::Sha1).toHex());
+                source.close();
+                QJsonObject object;
+                object.insert(QStringLiteral("id"), song.id);
+                object.insert(QStringLiteral("sFile"),
+                              QDir(folder).relativeFilePath(path));
+                object.insert(QStringLiteral("hash"), hash);
+                if (songIndices.contains(song.id))
+                    overrideSongs.replace(songIndices.value(song.id), object);
+                else
+                {
+                    songIndices.insert(song.id, overrideSongs.size());
+                    overrideSongs.append(object);
+                }
+            }
+            overrideRoot.insert(QStringLiteral("songs"), overrideSongs);
+
+            QJsonArray overrideSamples = overrideRoot.value(QStringLiteral("samples")).toArray();
+            QHash<int, int> sampleIndices;
+            for (int i = 0; i < overrideSamples.size(); ++i)
+                sampleIndices.insert(overrideSamples.at(i).toObject()
+                                     .value(QStringLiteral("id")).toInt(-1), i);
+            for (const Sample &sample : data.samples)
+            {
+                if (sample.pcm.isEmpty())
+                    continue;
+                const QString path = SoundProjectLayout::overrideSamplePath(folder, sample.id);
+                if (QFileInfo::exists(path))
+                    continue;
+                const Sample *baseSample = nullptr;
+                for (const Sample &candidate : vanillaData.samples)
+                {
+                    if (candidate.id == sample.id)
+                    {
+                        baseSample = &candidate;
+                        break;
+                    }
+                }
+                if (baseSample && baseSample->sha1 == sample.sha1 &&
+                        baseSample->size == sample.size)
+                    continue;
+                if (!QDir().mkpath(QFileInfo(path).dir().path()))
+                    return QStringLiteral("Cannot create override folder for %1.").arg(path);
+                const QString error = SoundWavIO::write(sample, path);
+                if (!error.isEmpty())
+                    return error;
+                QFile source(path);
+                if (!source.open(QIODevice::ReadOnly))
+                    continue;
+                const QString hash = QString::fromLatin1(QCryptographicHash::hash(
+                            source.readAll(), QCryptographicHash::Sha1).toHex());
+                source.close();
+                QJsonObject object;
+                object.insert(QStringLiteral("id"), sample.id);
+                object.insert(QStringLiteral("wavFile"),
+                              QDir(folder).relativeFilePath(path));
+                object.insert(QStringLiteral("hash"), hash);
+                if (sampleIndices.contains(sample.id))
+                    overrideSamples.replace(sampleIndices.value(sample.id), object);
+                else
+                {
+                    sampleIndices.insert(sample.id, overrideSamples.size());
+                    overrideSamples.append(object);
+                }
+            }
+            overrideRoot.insert(QStringLiteral("samples"), overrideSamples);
+        }
+        QFile overrideOut(SoundProjectLayout::overrideIndexPath(folder));
+        if (overrideOut.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        {
+            overrideOut.write(QJsonDocument(overrideRoot).toJson(QJsonDocument::Indented));
+            overrideOut.close();
         }
 
         if (warningsOut)
